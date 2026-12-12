@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: 仓库卫生检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 检查 README 与仓库整洁性
+        run: |
+          set -euo pipefail
+          if [ ! -s README.md ]; then
+            echo "::error::README.md 缺失或为空"
+            exit 1
+          fi
+          echo "README.md OK：$(wc -l < README.md) 行"
+          if git ls-files | grep -E '(^|/)\.DS_Store$'; then
+            echo "::error::仓库跟踪了 .DS_Store，请加入 .gitignore"
+            exit 1
+          fi
+          echo "仓库不含 .DS_Store"
+          if [ ! -f .github/workflows/ci.yml ]; then
+            echo "::error::CI 工作流文件缺失"
+            exit 1
+          fi
+          echo "CI workflow OK"
+
+  build-watchos:
+    name: 编译 watchOS App
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 工具链信息
+        run: |
+          xcodebuild -version
+          xcrun simctl list runtimes 2>/dev/null | grep -i watch || echo "未发现 watchOS 模拟器运行时（不影响编译）"
+
+      - name: 探测 scheme
+        id: detect
+        run: |
+          set -euo pipefail
+          xcodebuild -list -project TuneWave.xcodeproj -json > xcode-list.json
+          cat xcode-list.json
+          SCHEME=$(python3 -c "import json;d=json.load(open('xcode-list.json'));s=(d.get('project') or {}).get('schemes') or [];w=[x for x in s if x.strip()=='TuneWave Watch App'] or [x for x in s if 'Watch' in x and 'Test' not in x] or s;print(w[0] if w else '')")
+          if [ -n "$SCHEME" ]; then
+            echo "mode=scheme" >> "$GITHUB_OUTPUT"
+            echo "value=$SCHEME" >> "$GITHUB_OUTPUT"
+            echo "使用 scheme：$SCHEME"
+          else
+            echo "mode=target" >> "$GITHUB_OUTPUT"
+            echo "value=TuneWave Watch App" >> "$GITHUB_OUTPUT"
+            echo "仓库未共享 scheme，回退 -target 方式"
+          fi
+
+      - name: 编译（scheme 方式）
+        if: steps.detect.outputs.mode == 'scheme'
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project TuneWave.xcodeproj \
+            -scheme "${{ steps.detect.outputs.value }}" \
+            -destination 'generic/platform=watchOS Simulator' \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee build.log
+
+      - name: 编译（-target 回退方式）
+        if: steps.detect.outputs.mode == 'target'
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project TuneWave.xcodeproj \
+            -target "${{ steps.detect.outputs.value }}" \
+            -sdk watchsimulator \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee build.log
